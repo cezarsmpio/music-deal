@@ -32,7 +32,9 @@ COPY --from=build /music-deal /usr/local/bin/music-deal
 COPY --from=build /yt-dlp /usr/local/bin/yt-dlp
 
 USER app
-ENV KV_PATH=/data/music-deal.sqlite3
+ENV KV_PATH=/data/music-deal.sqlite3 \
+  YTDLP_PATH=/usr/local/bin/yt-dlp \
+  FFMPEG_PATH=/usr/bin/ffmpeg
 VOLUME ["/data"]
 EXPOSE 8000
 

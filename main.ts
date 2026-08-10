@@ -9,8 +9,9 @@ const MAX_CONCURRENT_SONGS = Number(
 );
 const QUEUE_BACKOFF_SCHEDULE = [1_000, 5_000];
 const KV_PATH = Deno.env.get("KV_PATH") ?? "music-deal.sqlite3";
-const YTDLP_PATH = Deno.env.get("YTDLP_PATH") ?? "/usr/local/bin/yt-dlp";
-const FFMPEG_PATH = Deno.env.get("FFMPEG_PATH") ?? "/usr/bin/ffmpeg";
+const YTDLP_PATH = Deno.env.get("YTDLP_PATH");
+const FFMPEG_PATH = Deno.env.get("FFMPEG_PATH");
+const YTDLP_COOKIES_BASE64 = Deno.env.get("YTDLP_COOKIES_BASE64");
 
 interface Job {
   id: string;
@@ -71,14 +72,30 @@ async function downloadSong(
   url: string,
   filePath: string,
 ): Promise<void> {
-  await yt
-    .download(url)
-    .extractAudio("mp3")
-    .audioQuality("0")
-    .embedThumbnail()
-    .embedMetadata()
-    .setOutputTemplate(filePath)
-    .run();
+  const download = yt.download(url, { jsRuntime: "deno" });
+  let cookiesFile: string | undefined;
+
+  try {
+    if (YTDLP_COOKIES_BASE64) {
+      cookiesFile = await Deno.makeTempFile({ prefix: "music-deal-cookies-" });
+      await Deno.writeTextFile(cookiesFile, atob(YTDLP_COOKIES_BASE64));
+      download.cookies(cookiesFile);
+    } else {
+      download.cookiesFromBrowser("chrome");
+    }
+
+    await download
+      .extractAudio("mp3")
+      .audioQuality("0")
+      .embedThumbnail()
+      .embedMetadata()
+      .setOutputTemplate(filePath)
+      .run();
+  } finally {
+    if (cookiesFile) {
+      await Deno.remove(cookiesFile).catch(() => undefined);
+    }
+  }
 }
 
 async function connectSftp(sftp: SftpClient): Promise<void> {
@@ -172,7 +189,10 @@ async function processSongs(songs: VideoInfo[], yt: YtDlp): Promise<void> {
 }
 
 async function processJob(job: Job, kv: Deno.Kv): Promise<void> {
-  const yt = new YtDlp({ binaryPath: YTDLP_PATH, ffmpegPath: FFMPEG_PATH });
+  const yt = new YtDlp({
+    ...(YTDLP_PATH ? { binaryPath: YTDLP_PATH } : {}),
+    ...(FFMPEG_PATH ? { ffmpegPath: FFMPEG_PATH } : {}),
+  });
 
   const statusEntry = await kv.get<JobStatus>(["jobs", job.id]);
   if (
