@@ -85,6 +85,7 @@ async function downloadSong(
     }
 
     await download
+      .format("bestaudio/best")
       .extractAudio("mp3")
       .audioQuality("0")
       .embedThumbnail()
