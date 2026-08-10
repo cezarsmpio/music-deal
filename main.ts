@@ -51,8 +51,9 @@ async function hashUrl(url: string): Promise<string> {
   ).join("");
 }
 
-function getRemoteFilePath(song: VideoInfo): string {
-  return join(UPLOAD_MUSIC_DIR, `${song.channel} - ${song.title}.mp3`);
+export function getRemoteFilePath(song: VideoInfo): string {
+  const filename = `${song.channel} - ${song.title}`.replace(/[\/\0]/g, "_");
+  return join(UPLOAD_MUSIC_DIR, `${filename}.mp3`);
 }
 
 function getSongUrl(song: VideoInfo): string {
@@ -67,36 +68,58 @@ async function createDownloadPath(): Promise<{
   return { directory, file: join(directory, "audio.mp3") };
 }
 
+async function withCookies<T>(
+  callback: (cookiesFile: string | undefined) => Promise<T>,
+): Promise<T> {
+  if (!YTDLP_COOKIES_BASE64) {
+    return await callback(undefined);
+  }
+
+  const cookiesFile = await Deno.makeTempFile({
+    prefix: "music-deal-cookies-",
+  });
+  try {
+    await Deno.writeTextFile(cookiesFile, atob(YTDLP_COOKIES_BASE64));
+    return await callback(cookiesFile);
+  } finally {
+    await Deno.remove(cookiesFile).catch(() => undefined);
+  }
+}
+
+function configureCookies(
+  download: ReturnType<YtDlp["download"]>,
+  cookiesFile: string | undefined,
+): void {
+  if (cookiesFile) {
+    download.cookies(cookiesFile);
+  } else {
+    download.cookiesFromBrowser("chrome");
+  }
+}
+
 async function downloadSong(
   yt: YtDlp,
   url: string,
   filePath: string,
-): Promise<void> {
-  const download = yt.download(url);
-  let cookiesFile: string | undefined;
+  cookiesFile: string | undefined,
+): Promise<string> {
+  const download = yt.download(url, { jsRuntime: "deno" });
+  configureCookies(download, cookiesFile);
 
-  try {
-    if (YTDLP_COOKIES_BASE64) {
-      cookiesFile = await Deno.makeTempFile({ prefix: "music-deal-cookies-" });
-      await Deno.writeTextFile(cookiesFile, atob(YTDLP_COOKIES_BASE64));
-      download.cookies(cookiesFile);
-    } else {
-      download.cookiesFromBrowser("chrome");
-    }
+  const result = await download
+    .filter("audioonly")
+    .format("mp3")
+    .quality(0)
+    .embedThumbnail()
+    .embedMetadata()
+    .setOutputTemplate(filePath)
+    .run();
 
-    await download
-      .filter("audioonly")
-      .format("mp3")
-      .quality(0)
-      .embedThumbnail()
-      .embedMetadata()
-      .setOutputTemplate(filePath)
-      .run();
-  } finally {
-    if (cookiesFile) {
-      await Deno.remove(cookiesFile).catch(() => undefined);
-    }
+  const downloadedFile = result.filePaths.at(-1);
+  if (!downloadedFile) {
+    throw new Error("yt-dlp did not report an output file");
   }
+  return downloadedFile;
 }
 
 async function connectSftp(sftp: SftpClient): Promise<void> {
@@ -107,7 +130,11 @@ async function connectSftp(sftp: SftpClient): Promise<void> {
   });
 }
 
-async function processSong(song: VideoInfo, yt: YtDlp): Promise<void> {
+async function processSong(
+  song: VideoInfo,
+  yt: YtDlp,
+  cookiesFile: string | undefined,
+): Promise<void> {
   const sftp = new SftpClient();
   let downloadDirectory: string | undefined;
 
@@ -125,10 +152,15 @@ async function processSong(song: VideoInfo, yt: YtDlp): Promise<void> {
     downloadDirectory = download.directory;
 
     console.log(`Downloading: ${song.title}`);
-    await downloadSong(yt, getSongUrl(song), download.file);
+    const downloadedFile = await downloadSong(
+      yt,
+      getSongUrl(song),
+      download.file,
+      cookiesFile,
+    );
 
     console.log(`Uploading: ${song.title}`);
-    await sftp.put(download.file, remoteFile);
+    await sftp.put(downloadedFile, remoteFile);
     console.log(`Uploaded: ${song.title}`);
   } catch (error) {
     console.error(
@@ -183,9 +215,13 @@ export async function processWithConcurrency<T>(
   }
 }
 
-async function processSongs(songs: VideoInfo[], yt: YtDlp): Promise<void> {
+async function processSongs(
+  songs: VideoInfo[],
+  yt: YtDlp,
+  cookiesFile: string | undefined,
+): Promise<void> {
   await processWithConcurrency(songs, MAX_CONCURRENT_SONGS, (song) =>
-    processSong(song, yt),
+    processSong(song, yt, cookiesFile),
   );
 }
 
@@ -223,16 +259,21 @@ async function processJob(job: Job, kv: Deno.Kv): Promise<void> {
   await logOperation(kv, job, "processing", status.attempts);
 
   console.log(`[${job.id}] Getting song info...`);
-  const result = await yt.getInfoAsync(job.url);
-
-  if (result._type === "video") {
-    await processSong(result, yt);
-  } else {
-    console.log(
-      `[${job.id}] Processing playlist: ${result.title} (${result.entries.length} songs)`,
+  await withCookies(async (cookiesFile) => {
+    const result = await yt.getInfoAsync(
+      job.url,
+      cookiesFile ? { cookies: cookiesFile } : { cookiesFromBrowser: "chrome" },
     );
-    await processSongs(result.entries, yt);
-  }
+
+    if (result._type === "video") {
+      await processSong(result, yt, cookiesFile);
+    } else {
+      console.log(
+        `[${job.id}] Processing playlist: ${result.title} (${result.entries.length} songs)`,
+      );
+      await processSongs(result.entries, yt, cookiesFile);
+    }
+  });
 
   await kv
     .atomic()

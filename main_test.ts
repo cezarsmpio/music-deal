@@ -1,5 +1,6 @@
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import {
+  getRemoteFilePath,
   handleRequest,
   parseYoutubeUrl,
   processWithConcurrency,
@@ -14,6 +15,16 @@ Deno.test("parseYoutubeUrl accepts YouTube URLs", () => {
 
 Deno.test("parseYoutubeUrl rejects URLs outside YouTube", () => {
   assertThrows(() => parseYoutubeUrl("https://example.com/video"));
+});
+
+Deno.test("getRemoteFilePath sanitizes path separators in metadata", () => {
+  assertEquals(
+    getRemoteFilePath({
+      channel: "Jay-Z",
+      title: "Numb / Encore",
+    } as never),
+    "/opt/navidrome/music/.untagged/Jay-Z - Numb _ Encore.mp3",
+  );
 });
 
 Deno.test(
