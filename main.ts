@@ -85,8 +85,9 @@ async function downloadSong(
     }
 
     await download
-      .extractAudio("mp3")
-      .audioQuality("0")
+      .filter("audioonly")
+      .format("mp3")
+      .quality(0)
       .embedThumbnail()
       .embedMetadata()
       .setOutputTemplate(filePath)
