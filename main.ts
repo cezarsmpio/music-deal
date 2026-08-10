@@ -72,7 +72,7 @@ async function downloadSong(
   url: string,
   filePath: string,
 ): Promise<void> {
-  const download = yt.download(url, { jsRuntime: "deno" });
+  const download = yt.download(url);
   let cookiesFile: string | undefined;
 
   try {
@@ -85,7 +85,6 @@ async function downloadSong(
     }
 
     await download
-      .format("bestaudio/best")
       .extractAudio("mp3")
       .audioQuality("0")
       .embedThumbnail()
