@@ -1,0 +1,335 @@
+import { join } from "@std/path";
+import SftpClient from "sftp";
+import { type VideoInfo, YtDlp } from "ytdlp-nodejs";
+
+const UPLOAD_MUSIC_DIR =
+  Deno.env.get("UPLOAD_MUSIC_DIR") ?? "/opt/navidrome/music/.untagged";
+const MAX_CONCURRENT_SONGS = Number(
+  Deno.env.get("MAX_CONCURRENT_SONGS") ?? "3",
+);
+const QUEUE_BACKOFF_SCHEDULE = [1_000, 5_000];
+const KV_PATH = Deno.env.get("KV_PATH") ?? "music-deal.sqlite3";
+
+interface Job {
+  id: string;
+  url: string;
+  urlHash: string;
+}
+
+interface JobStatus {
+  url: string;
+  status: "queued" | "processing" | "completed" | "failed";
+  attempts: number;
+}
+
+export function parseYoutubeUrl(url: unknown): string {
+  if (typeof url !== "string" || !URL.canParse(url)) {
+    throw new Error("No URL provided or invalid URL");
+  }
+
+  const parsedUrl = new URL(url);
+  if (
+    parsedUrl.hostname !== "youtube.com" &&
+    !parsedUrl.hostname.endsWith(".youtube.com")
+  ) {
+    throw new Error("Invalid youtube.com URL");
+  }
+
+  return parsedUrl.toString();
+}
+
+async function hashUrl(url: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(url),
+  );
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+function getRemoteFilePath(song: VideoInfo): string {
+  return join(UPLOAD_MUSIC_DIR, `${song.channel} - ${song.title}.mp3`);
+}
+
+function getSongUrl(song: VideoInfo): string {
+  return song.url || `https://www.youtube.com/watch?v=${song.id}`;
+}
+
+async function createDownloadPath(): Promise<{
+  directory: string;
+  file: string;
+}> {
+  const directory = await Deno.makeTempDir({ prefix: "music-deal-" });
+  return { directory, file: join(directory, "audio.mp3") };
+}
+
+async function downloadSong(
+  yt: YtDlp,
+  url: string,
+  filePath: string,
+): Promise<void> {
+  await yt
+    .download(url, { cookiesFromBrowser: "chrome" })
+    .extractAudio("mp3")
+    .audioQuality("0")
+    .embedThumbnail()
+    .embedMetadata()
+    .setOutputTemplate(filePath)
+    .run();
+}
+
+async function connectSftp(sftp: SftpClient): Promise<void> {
+  await sftp.connect({
+    host: Deno.env.get("SFTP_HOST"),
+    username: Deno.env.get("SFTP_USERNAME"),
+    password: Deno.env.get("SFTP_PASSWORD"),
+  });
+}
+
+async function processSong(song: VideoInfo, yt: YtDlp): Promise<void> {
+  const sftp = new SftpClient();
+  let downloadDirectory: string | undefined;
+
+  try {
+    await connectSftp(sftp);
+
+    const remoteFile = getRemoteFilePath(song);
+
+    if (await sftp.exists(remoteFile)) {
+      console.log(`Already exists, skipping: ${song.title}`);
+      return;
+    }
+
+    const download = await createDownloadPath();
+    downloadDirectory = download.directory;
+
+    console.log(`Downloading: ${song.title}`);
+    await downloadSong(yt, getSongUrl(song), download.file);
+
+    console.log(`Uploading: ${song.title}`);
+    await sftp.put(download.file, remoteFile);
+    console.log(`Uploaded: ${song.title}`);
+  } catch (error) {
+    console.error(
+      `Failed: ${song.title}: ${
+        error instanceof Error ? error.message : error
+      }`,
+    );
+    throw error;
+  } finally {
+    if (downloadDirectory) {
+      await Deno.remove(downloadDirectory, { recursive: true }).catch(
+        () => undefined,
+      );
+    }
+    await sftp.end().catch(() => undefined);
+  }
+}
+
+export async function processWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  processItem: (item: T) => Promise<void>,
+): Promise<void> {
+  const pendingItems = [...items];
+  const workerCount = Math.min(concurrency, pendingItems.length);
+  let stopScheduling = false;
+
+  const results = await Promise.allSettled(
+    Array.from({ length: workerCount }, async () => {
+      while (!stopScheduling && pendingItems.length > 0) {
+        const item = pendingItems.shift();
+        if (item) {
+          try {
+            await processItem(item);
+          } catch (error) {
+            stopScheduling = true;
+            throw error;
+          }
+        }
+      }
+    }),
+  );
+
+  const failures = results.filter(
+    (result): result is PromiseRejectedResult => result.status === "rejected",
+  );
+  if (failures.length > 0) {
+    throw new AggregateError(
+      failures.map((failure) => failure.reason),
+      "One or more song transfers failed",
+    );
+  }
+}
+
+async function processSongs(songs: VideoInfo[], yt: YtDlp): Promise<void> {
+  await processWithConcurrency(songs, MAX_CONCURRENT_SONGS, (song) =>
+    processSong(song, yt),
+  );
+}
+
+async function processJob(job: Job, kv: Deno.Kv): Promise<void> {
+  const yt = new YtDlp();
+
+  const statusEntry = await kv.get<JobStatus>(["jobs", job.id]);
+  if (
+    !statusEntry.value ||
+    statusEntry.value.status === "completed" ||
+    statusEntry.value.status === "failed" ||
+    statusEntry.value.status === "processing"
+  ) {
+    return;
+  }
+
+  const status: JobStatus = {
+    ...statusEntry.value,
+    status: "processing",
+    attempts: statusEntry.value.attempts + 1,
+  };
+  const processing = await kv
+    .atomic()
+    .check(statusEntry)
+    .set(["jobs", job.id], status)
+    .commit();
+  if (!processing.ok) {
+    return;
+  }
+
+  await logOperation(kv, job, "processing", status.attempts);
+
+  console.log(`[${job.id}] Getting song info...`);
+  const result = await yt.getInfoAsync(job.url);
+
+  if (result._type === "video") {
+    await processSong(result, yt);
+  } else {
+    console.log(
+      `[${job.id}] Processing playlist: ${result.title} (${result.entries.length} songs)`,
+    );
+    await processSongs(result.entries, yt);
+  }
+
+  await kv
+    .atomic()
+    .set(["jobs", job.id], { ...status, status: "completed" })
+    .delete(["job-urls", job.urlHash])
+    .commit();
+  await logOperation(kv, job, "completed");
+}
+
+async function logOperation(
+  kv: Deno.Kv,
+  job: Job,
+  operation: string,
+  attempt?: number,
+  error?: unknown,
+): Promise<void> {
+  const message = error instanceof Error ? error.message : error;
+  console.log(
+    `[${job.id}] ${operation}${attempt ? ` (attempt ${attempt})` : ""}`,
+  );
+  await kv.set(
+    ["jobs", job.id, "operations", Date.now(), crypto.randomUUID()],
+    { operation, attempt, error: message, timestamp: new Date().toISOString() },
+  );
+}
+
+export async function handleRequest(
+  request: Request,
+  kv: Deno.Kv,
+): Promise<Response> {
+  const { pathname } = new URL(request.url);
+
+  if (request.method !== "POST" || pathname !== "/jobs") {
+    return new Response("Not found", { status: 404 });
+  }
+
+  let url: string;
+  try {
+    const { url: requestUrl } = await request.json();
+    url = parseYoutubeUrl(requestUrl);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Invalid request";
+    return Response.json({ error: message }, { status: 400 });
+  }
+
+  const urlHash = await hashUrl(url);
+  const urlKey: Deno.KvKey = ["job-urls", urlHash];
+  const existing = await kv.get<string>(urlKey);
+  if (existing.value) {
+    return Response.json(
+      { jobId: existing.value, deduplicated: true },
+      {
+        status: 202,
+      },
+    );
+  }
+
+  const job: Job = { id: crypto.randomUUID(), url, urlHash };
+  const queuedStatus: JobStatus = { url, status: "queued", attempts: 0 };
+  const queued = await kv
+    .atomic()
+    .check(existing)
+    .set(urlKey, job.id)
+    .set(["jobs", job.id], queuedStatus)
+    .set(["jobs", job.id, "operations", Date.now(), crypto.randomUUID()], {
+      operation: "queued",
+      timestamp: new Date().toISOString(),
+    })
+    .enqueue(job, {
+      backoffSchedule: QUEUE_BACKOFF_SCHEDULE,
+      keysIfUndelivered: [["jobs", job.id, "undelivered"]],
+    })
+    .commit();
+
+  if (!queued.ok) {
+    const winner = await kv.get<string>(urlKey);
+    if (winner.value) {
+      return Response.json(
+        { jobId: winner.value, deduplicated: true },
+        {
+          status: 202,
+        },
+      );
+    }
+    return Response.json({ error: "Could not queue job" }, { status: 503 });
+  }
+
+  console.log(`[${job.id}] queued`);
+  return Response.json({ jobId: job.id, deduplicated: false }, { status: 202 });
+}
+
+async function main(): Promise<void> {
+  const kv = await Deno.openKv(KV_PATH);
+
+  kv.listenQueue(async (job: Job) => {
+    try {
+      await processJob(job, kv);
+    } catch (error) {
+      const status = await kv.get<JobStatus>(["jobs", job.id]);
+      const attempts = status.value?.attempts;
+      const terminal = attempts === QUEUE_BACKOFF_SCHEDULE.length + 1;
+      if (status.value) {
+        await kv.set(["jobs", job.id], {
+          ...status.value,
+          status: terminal ? "failed" : "queued",
+        });
+      }
+      await logOperation(
+        kv,
+        job,
+        terminal ? "failed" : "retrying",
+        attempts,
+        error,
+      );
+      throw error;
+    }
+  });
+
+  Deno.serve((request) => handleRequest(request, kv));
+}
+
+if (import.meta.main) {
+  await main();
+}
