@@ -72,7 +72,7 @@ async function downloadSong(
   filePath: string,
 ): Promise<void> {
   await yt
-    .download(url, { cookiesFromBrowser: "chrome" })
+    .download(url)
     .extractAudio("mp3")
     .audioQuality("0")
     .embedThumbnail()
