@@ -1,5 +1,9 @@
 FROM denoland/deno:2.9.5 AS build
 
+RUN apt-get update \
+  && apt-get install --yes --no-install-recommends nodejs npm python3 make g++ \
+  && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY deno.json deno.lock main.ts ./
 
