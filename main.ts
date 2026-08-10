@@ -20,7 +20,7 @@ interface Job {
 
 interface JobStatus {
   url: string;
-  status: "queued" | "processing" | "completed" | "failed";
+  status: "queued" | "processing" | "completed" | "failed" | "cancelled";
   attempts: number;
 }
 
@@ -179,6 +179,7 @@ async function processJob(job: Job, kv: Deno.Kv): Promise<void> {
     !statusEntry.value ||
     statusEntry.value.status === "completed" ||
     statusEntry.value.status === "failed" ||
+    statusEntry.value.status === "cancelled" ||
     statusEntry.value.status === "processing"
   ) {
     return;
@@ -247,9 +248,14 @@ export async function handleRequest(
     return new Response("Not found", { status: 404 });
   }
 
+  let force = false;
   let url: string;
   try {
-    const { url: requestUrl } = await request.json();
+    const { force: requestForce, url: requestUrl } = await request.json();
+    if (requestForce !== undefined && typeof requestForce !== "boolean") {
+      throw new Error("Force must be a boolean");
+    }
+    force = requestForce ?? false;
     url = parseYoutubeUrl(requestUrl);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Invalid request";
@@ -259,7 +265,7 @@ export async function handleRequest(
   const urlHash = await hashUrl(url);
   const urlKey: Deno.KvKey = ["job-urls", urlHash];
   const existing = await kv.get<string>(urlKey);
-  if (existing.value) {
+  if (existing.value && !force) {
     return Response.json(
       { jobId: existing.value, deduplicated: true },
       {
@@ -270,9 +276,25 @@ export async function handleRequest(
 
   const job: Job = { id: crypto.randomUUID(), url, urlHash };
   const queuedStatus: JobStatus = { url, status: "queued", attempts: 0 };
-  const queued = await kv
-    .atomic()
-    .check(existing)
+  const queueOperation = kv.atomic().check(existing);
+
+  if (existing.value) {
+    const existingStatus = await kv.get<JobStatus>(["jobs", existing.value]);
+    if (existingStatus.value?.status === "processing") {
+      return Response.json(
+        { error: "Cannot force a job that is already processing" },
+        { status: 409 },
+      );
+    }
+    if (existingStatus.value?.status === "queued") {
+      queueOperation.check(existingStatus).set(["jobs", existing.value], {
+        ...existingStatus.value,
+        status: "cancelled",
+      });
+    }
+  }
+
+  const queued = await queueOperation
     .set(urlKey, job.id)
     .set(["jobs", job.id], queuedStatus)
     .set(["jobs", job.id, "operations", Date.now(), crypto.randomUUID()], {
@@ -287,7 +309,7 @@ export async function handleRequest(
 
   if (!queued.ok) {
     const winner = await kv.get<string>(urlKey);
-    if (winner.value) {
+    if (winner.value && !force) {
       return Response.json(
         { jobId: winner.value, deduplicated: true },
         {

@@ -80,3 +80,36 @@ Deno.test(
     }
   },
 );
+
+Deno.test("force replaces a queued deduplicated job", async () => {
+  const directory = await Deno.makeTempDir({ prefix: "music-deal-test-" });
+  const kv = await Deno.openKv(`${directory}/jobs.sqlite3`);
+  const request = (force = false) =>
+    new Request("http://localhost/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        url: "https://music.youtube.com/playlist?list=OLAK5uy_nE-SkwNA6lYF99wd-MHzJVqThnUIJGe3I",
+        force,
+      }),
+    });
+
+  try {
+    const first = await handleRequest(request(), kv);
+    const firstBody = await first.json();
+    const forced = await handleRequest(request(true), kv);
+    const forcedBody = await forced.json();
+
+    assertEquals(forced.status, 202);
+    assertEquals(forcedBody.deduplicated, false);
+    assert(firstBody.jobId !== forcedBody.jobId);
+    assertEquals(
+      (await kv.get<{ status: string }>(["jobs", firstBody.jobId])).value
+        ?.status,
+      "cancelled",
+    );
+  } finally {
+    kv.close();
+    await Deno.remove(directory, { recursive: true });
+  }
+});
