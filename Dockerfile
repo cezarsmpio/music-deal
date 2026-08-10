@@ -15,6 +15,10 @@ RUN deno compile \
   --output /music-deal \
   main.ts
 
+RUN ytdlp_binary=$(find node_modules -type f -path '*/ytdlp-nodejs/bin/yt-dlp_linux_*' -print -quit) \
+  && test -n "$ytdlp_binary" \
+  && install -m 755 "$ytdlp_binary" /yt-dlp
+
 FROM debian:bookworm-slim
 
 RUN apt-get update \
@@ -25,6 +29,7 @@ RUN apt-get update \
   && chown app:app /data
 
 COPY --from=build /music-deal /usr/local/bin/music-deal
+COPY --from=build /yt-dlp /usr/local/bin/yt-dlp
 
 USER app
 ENV KV_PATH=/data/music-deal.sqlite3

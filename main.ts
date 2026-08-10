@@ -9,6 +9,8 @@ const MAX_CONCURRENT_SONGS = Number(
 );
 const QUEUE_BACKOFF_SCHEDULE = [1_000, 5_000];
 const KV_PATH = Deno.env.get("KV_PATH") ?? "music-deal.sqlite3";
+const YTDLP_PATH = Deno.env.get("YTDLP_PATH") ?? "/usr/local/bin/yt-dlp";
+const FFMPEG_PATH = Deno.env.get("FFMPEG_PATH") ?? "/usr/bin/ffmpeg";
 
 interface Job {
   id: string;
@@ -170,7 +172,7 @@ async function processSongs(songs: VideoInfo[], yt: YtDlp): Promise<void> {
 }
 
 async function processJob(job: Job, kv: Deno.Kv): Promise<void> {
-  const yt = new YtDlp();
+  const yt = new YtDlp({ binaryPath: YTDLP_PATH, ffmpegPath: FFMPEG_PATH });
 
   const statusEntry = await kv.get<JobStatus>(["jobs", job.id]);
   if (
