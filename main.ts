@@ -8,6 +8,7 @@ const MAX_CONCURRENT_SONGS = Number(
   Deno.env.get("MAX_CONCURRENT_SONGS") ?? "3",
 );
 const QUEUE_BACKOFF_SCHEDULE = [1_000, 5_000];
+const MAX_JOB_ATTEMPTS = QUEUE_BACKOFF_SCHEDULE.length + 1;
 const KV_PATH = Deno.env.get("KV_PATH") ?? "music-deal.sqlite3";
 const YTDLP_PATH = Deno.env.get("YTDLP_PATH");
 const FFMPEG_PATH = Deno.env.get("FFMPEG_PATH");
@@ -54,6 +55,16 @@ async function hashUrl(url: string): Promise<string> {
 export function getRemoteFilePath(song: VideoInfo): string {
   const filename = `${song.channel} - ${song.title}`.replace(/[\/\0]/g, "_");
   return join(UPLOAD_MUSIC_DIR, `${filename}.mp3`);
+}
+
+export function isPermanentMediaError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+
+  return /video unavailable|video is private|private video|requires premium|subscriber_only/i.test(
+    error.message,
+  );
 }
 
 function getSongUrl(song: VideoInfo): string {
@@ -107,9 +118,9 @@ async function downloadSong(
   configureCookies(download, cookiesFile);
 
   const result = await download
-    .filter("audioonly")
-    .format("mp3")
-    .quality(0)
+    .extractAudio("mp3")
+    .audioFormat("mp3")
+    .audioQuality("0")
     .embedThumbnail()
     .embedMetadata()
     .setOutputTemplate(filePath)
@@ -196,6 +207,9 @@ export async function processWithConcurrency<T>(
           try {
             await processItem(item);
           } catch (error) {
+            if (isPermanentMediaError(error)) {
+              continue;
+            }
             stopScheduling = true;
             throw error;
           }
@@ -386,6 +400,37 @@ export async function handleRequest(
   return Response.json({ jobId: job.id, deduplicated: false }, { status: 202 });
 }
 
+export async function retryJob(
+  job: Job,
+  kv: Deno.Kv,
+  error: unknown,
+): Promise<void> {
+  const statusEntry = await kv.get<JobStatus>(["jobs", job.id]);
+  const attempts = statusEntry.value?.attempts;
+  if (!statusEntry.value || !attempts) {
+    return;
+  }
+
+  const terminal = attempts >= MAX_JOB_ATTEMPTS;
+  if (terminal) {
+    await kv.set(["jobs", job.id], { ...statusEntry.value, status: "failed" });
+    await logOperation(kv, job, "failed", attempts, error);
+    return;
+  }
+
+  const delay = QUEUE_BACKOFF_SCHEDULE[attempts - 1];
+  await kv
+    .atomic()
+    .check(statusEntry)
+    .set(["jobs", job.id], { ...statusEntry.value, status: "queued" })
+    .enqueue(job, {
+      delay,
+      keysIfUndelivered: [["jobs", job.id, "undelivered"]],
+    })
+    .commit();
+  await logOperation(kv, job, "retrying", attempts, error);
+}
+
 async function main(): Promise<void> {
   const kv = await Deno.openKv(KV_PATH);
 
@@ -393,23 +438,7 @@ async function main(): Promise<void> {
     try {
       await processJob(job, kv);
     } catch (error) {
-      const status = await kv.get<JobStatus>(["jobs", job.id]);
-      const attempts = status.value?.attempts;
-      const terminal = attempts === QUEUE_BACKOFF_SCHEDULE.length + 1;
-      if (status.value) {
-        await kv.set(["jobs", job.id], {
-          ...status.value,
-          status: terminal ? "failed" : "queued",
-        });
-      }
-      await logOperation(
-        kv,
-        job,
-        terminal ? "failed" : "retrying",
-        attempts,
-        error,
-      );
-      throw error;
+      await retryJob(job, kv, error);
     }
   });
 

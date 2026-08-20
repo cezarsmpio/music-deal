@@ -2,8 +2,10 @@ import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import {
   getRemoteFilePath,
   handleRequest,
+  isPermanentMediaError,
   parseYoutubeUrl,
   processWithConcurrency,
+  retryJob,
 } from "./main.ts";
 
 Deno.test("parseYoutubeUrl accepts YouTube URLs", () => {
@@ -24,6 +26,19 @@ Deno.test("getRemoteFilePath sanitizes path separators in metadata", () => {
       title: "Numb / Encore",
     } as never),
     "/opt/navidrome/music/.untagged/Jay-Z - Numb _ Encore.mp3",
+  );
+});
+
+Deno.test("isPermanentMediaError identifies unavailable private videos", () => {
+  assertEquals(
+    isPermanentMediaError(
+      new Error("Video unavailable. This video is private"),
+    ),
+    true,
+  );
+  assertEquals(
+    isPermanentMediaError(new Error("SFTP connection reset")),
+    false,
   );
 });
 
@@ -56,6 +71,67 @@ Deno.test(
     await assertRejects(() => processing, AggregateError);
     assertEquals(settled, true);
     assertEquals(processedItems.includes("must-not-start"), false);
+  },
+);
+
+Deno.test(
+  "processWithConcurrency skips permanently unavailable media",
+  async () => {
+    const processedItems: string[] = [];
+
+    await processWithConcurrency(["private", "available"], 1, async (item) => {
+      processedItems.push(item);
+      if (item === "private") {
+        throw new Error("Video unavailable. This video is private");
+      }
+    });
+
+    assertEquals(processedItems, ["private", "available"]);
+  },
+);
+
+Deno.test(
+  "retryJob explicitly schedules another KV queue delivery",
+  async () => {
+    const directory = await Deno.makeTempDir({ prefix: "music-deal-test-" });
+    const kv = await Deno.openKv(`${directory}/jobs.sqlite3`);
+    const job = {
+      id: crypto.randomUUID(),
+      url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      urlHash: "test-url-hash",
+    };
+    let resolveRetry!: () => void;
+    const retried = new Promise<void>((resolve) => {
+      resolveRetry = resolve;
+    });
+
+    kv.listenQueue((message) => {
+      if ((message as { id?: string }).id === job.id) {
+        resolveRetry();
+      }
+    });
+
+    try {
+      await kv.set(["jobs", job.id], {
+        url: job.url,
+        status: "processing",
+        attempts: 1,
+      });
+      await retryJob(job, kv, new Error("temporary download failure"));
+      await Promise.race([
+        retried,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("retry was not delivered")), 2_000),
+        ),
+      ]);
+      assertEquals(
+        (await kv.get<{ status: string }>(["jobs", job.id])).value?.status,
+        "queued",
+      );
+    } finally {
+      kv.close();
+      await Deno.remove(directory, { recursive: true });
+    }
   },
 );
 
