@@ -67,6 +67,49 @@ export function isPermanentMediaError(error: unknown): boolean {
   );
 }
 
+export class TaskQueue {
+  private running = 0;
+  private queue: Array<() => void> = [];
+
+  constructor(public readonly concurrency: number) {
+    if (concurrency < 1) {
+      throw new RangeError("Concurrency must be at least 1");
+    }
+  }
+
+  private acquire(): Promise<void> {
+    if (this.running < this.concurrency) {
+      this.running++;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      this.queue.push(() => {
+        this.running++;
+        resolve();
+      });
+    });
+  }
+
+  private release(): void {
+    this.running--;
+    const next = this.queue.shift();
+    if (next) {
+      next();
+    }
+  }
+
+  async run<T>(task: () => Promise<T>): Promise<T> {
+    await this.acquire();
+    try {
+      return await task();
+    } finally {
+      this.release();
+    }
+  }
+}
+
+export const downloadQueue = new TaskQueue(MAX_CONCURRENT_SONGS);
+
 function getSongUrl(song: VideoInfo): string {
   return song.url || `https://www.youtube.com/watch?v=${song.id}`;
 }
@@ -133,12 +176,24 @@ async function downloadSong(
   return downloadedFile;
 }
 
-async function connectSftp(sftp: SftpClient): Promise<void> {
-  await sftp.connect({
-    host: Deno.env.get("SFTP_HOST"),
-    username: Deno.env.get("SFTP_USERNAME"),
-    password: Deno.env.get("SFTP_PASSWORD"),
-  });
+async function withSftp<T>(
+  callback: (sftp: SftpClient) => Promise<T>,
+): Promise<T> {
+  const sftp = new SftpClient();
+  try {
+    await sftp.connect({
+      host: Deno.env.get("SFTP_HOST"),
+      port: Number(Deno.env.get("SFTP_PORT") ?? "22"),
+      username: Deno.env.get("SFTP_USERNAME"),
+      password: Deno.env.get("SFTP_PASSWORD"),
+      readyTimeout: 30_000,
+      keepaliveInterval: 10_000,
+      keepaliveCountMax: 3,
+    });
+    return await callback(sftp);
+  } finally {
+    await sftp.end().catch(() => undefined);
+  }
 }
 
 async function processSong(
@@ -146,15 +201,16 @@ async function processSong(
   yt: YtDlp,
   cookiesFile: string | undefined,
 ): Promise<void> {
-  const sftp = new SftpClient();
   let downloadDirectory: string | undefined;
 
   try {
-    await connectSftp(sftp);
-
     const remoteFile = getRemoteFilePath(song);
 
-    if (await sftp.exists(remoteFile)) {
+    const exists = await withSftp(async (sftp) => {
+      return Boolean(await sftp.exists(remoteFile));
+    });
+
+    if (exists) {
       console.log(`Already exists, skipping: ${song.title}`);
       return;
     }
@@ -171,7 +227,9 @@ async function processSong(
     );
 
     console.log(`Uploading: ${song.title}`);
-    await sftp.put(downloadedFile, remoteFile);
+    await withSftp(async (sftp) => {
+      await sftp.put(downloadedFile, remoteFile);
+    });
     console.log(`Uploaded: ${song.title}`);
   } catch (error) {
     console.error(
@@ -186,36 +244,38 @@ async function processSong(
         () => undefined,
       );
     }
-    await sftp.end().catch(() => undefined);
   }
 }
 
 export async function processWithConcurrency<T>(
   items: T[],
-  concurrency: number,
+  concurrencyOrQueue: number | TaskQueue,
   processItem: (item: T) => Promise<void>,
 ): Promise<void> {
-  const pendingItems = [...items];
-  const workerCount = Math.min(concurrency, pendingItems.length);
+  const queue =
+    typeof concurrencyOrQueue === "number"
+      ? new TaskQueue(concurrencyOrQueue)
+      : concurrencyOrQueue;
+
   let stopScheduling = false;
 
   const results = await Promise.allSettled(
-    Array.from({ length: workerCount }, async () => {
-      while (!stopScheduling && pendingItems.length > 0) {
-        const item = pendingItems.shift();
-        if (item) {
-          try {
-            await processItem(item);
-          } catch (error) {
-            if (isPermanentMediaError(error)) {
-              continue;
-            }
-            stopScheduling = true;
-            throw error;
-          }
+    items.map((item) =>
+      queue.run(async () => {
+        if (stopScheduling) {
+          return;
         }
-      }
-    }),
+        try {
+          await processItem(item);
+        } catch (error) {
+          if (isPermanentMediaError(error)) {
+            return;
+          }
+          stopScheduling = true;
+          throw error;
+        }
+      }),
+    ),
   );
 
   const failures = results.filter(
@@ -233,8 +293,9 @@ async function processSongs(
   songs: VideoInfo[],
   yt: YtDlp,
   cookiesFile: string | undefined,
+  queue: TaskQueue = downloadQueue,
 ): Promise<void> {
-  await processWithConcurrency(songs, MAX_CONCURRENT_SONGS, (song) =>
+  await processWithConcurrency(songs, queue, (song) =>
     processSong(song, yt, cookiesFile),
   );
 }
@@ -279,14 +340,13 @@ async function processJob(job: Job, kv: Deno.Kv): Promise<void> {
       cookiesFile ? { cookies: cookiesFile } : { cookiesFromBrowser: "chrome" },
     );
 
-    if (result._type === "video") {
-      await processSong(result, yt, cookiesFile);
-    } else {
+    const songs = result._type === "video" ? [result] : result.entries;
+    if (result._type !== "video") {
       console.log(
         `[${job.id}] Processing playlist: ${result.title} (${result.entries.length} songs)`,
       );
-      await processSongs(result.entries, yt, cookiesFile);
     }
+    await processSongs(songs, yt, cookiesFile);
   });
 
   await kv

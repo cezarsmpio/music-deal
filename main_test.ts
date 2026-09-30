@@ -6,6 +6,7 @@ import {
   parseYoutubeUrl,
   processWithConcurrency,
   retryJob,
+  TaskQueue,
 } from "./main.ts";
 
 Deno.test("parseYoutubeUrl accepts YouTube URLs", () => {
@@ -200,3 +201,56 @@ Deno.test("force replaces a queued deduplicated job", async () => {
     await Deno.remove(directory, { recursive: true });
   }
 });
+
+Deno.test("TaskQueue limits concurrency and executes tasks", async () => {
+  const queue = new TaskQueue(2);
+  let activeCount = 0;
+  let maxActiveCount = 0;
+  const executed: number[] = [];
+
+  const tasks = Array.from({ length: 6 }, (_, i) =>
+    queue.run(async () => {
+      activeCount++;
+      maxActiveCount = Math.max(maxActiveCount, activeCount);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      executed.push(i);
+      activeCount--;
+    }),
+  );
+
+  await Promise.all(tasks);
+  assertEquals(maxActiveCount, 2);
+  assertEquals(executed, [0, 1, 2, 3, 4, 5]);
+});
+
+Deno.test(
+  "multiple concurrent jobs share the same download queue respecting max concurrency",
+  async () => {
+    const queue = new TaskQueue(3);
+    let activeDownloads = 0;
+    let peakActiveDownloads = 0;
+    const completedItems: string[] = [];
+
+    const job1Songs = ["J1-S1", "J1-S2", "J1-S3", "J1-S4", "J1-S5"];
+    const job2Songs = ["J2-S1", "J2-S2", "J2-S3", "J2-S4"];
+
+    const processItem = async (song: string) => {
+      activeDownloads++;
+      peakActiveDownloads = Math.max(peakActiveDownloads, activeDownloads);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      completedItems.push(song);
+      activeDownloads--;
+    };
+
+    // Simulate 2 jobs starting at the same time and processing their songs
+    const job1Promise = processWithConcurrency(job1Songs, queue, processItem);
+    const job2Promise = processWithConcurrency(job2Songs, queue, processItem);
+
+    await Promise.all([job1Promise, job2Promise]);
+
+    assertEquals(peakActiveDownloads, 3);
+    assertEquals(completedItems.length, 9);
+    // Job 1's initial batch should start first in FIFO order
+    assertEquals(completedItems.slice(0, 3), ["J1-S1", "J1-S2", "J1-S3"]);
+  },
+);
