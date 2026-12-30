@@ -1,14 +1,14 @@
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { getRemoteFilePath } from "./downloaders/youtube.ts";
 import {
-  getRemoteFilePath,
-  handleRequest,
   isPermanentMediaError,
-  parseMusicUrl,
-  parseYoutubeUrl,
   processWithConcurrency,
-  retryJob,
   TaskQueue,
-} from "./main.ts";
+} from "./downloaders/shared/concurrency.ts";
+import { handleRequest } from "./http/jobs.ts";
+import { parseMusicUrl, parseYoutubeUrl } from "./jobs/validation.ts";
+import { retryJob } from "./jobs/worker.ts";
+import { getDownloaderForUrl } from "./downloaders/registry.ts";
 
 Deno.test("parseYoutubeUrl accepts YouTube URLs", () => {
   assertEquals(
@@ -39,6 +39,21 @@ Deno.test("parseMusicUrl accepts Spotify tracks, playlists, and albums", () => {
 Deno.test("parseMusicUrl rejects unsupported hosts and non-web URLs", () => {
   assertThrows(() => parseMusicUrl("https://example.com/track/123"));
   assertThrows(() => parseMusicUrl("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
+});
+
+Deno.test("downloader registry selects a module by domain", () => {
+  assertEquals(
+    getDownloaderForUrl("https://open.spotify.com/track/example")?.id,
+    "spotify",
+  );
+  assertEquals(
+    getDownloaderForUrl("https://music.youtube.com/watch?v=example")?.id,
+    "youtube",
+  );
+  assertEquals(
+    getDownloaderForUrl("https://spotify.com.evil.test/track/1"),
+    undefined,
+  );
 });
 
 Deno.test("jobs endpoint queues Spotify URLs", async () => {
