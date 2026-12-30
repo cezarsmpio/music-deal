@@ -3,6 +3,7 @@ import {
   getRemoteFilePath,
   handleRequest,
   isPermanentMediaError,
+  parseMusicUrl,
   parseYoutubeUrl,
   processWithConcurrency,
   retryJob,
@@ -18,6 +19,57 @@ Deno.test("parseYoutubeUrl accepts YouTube URLs", () => {
 
 Deno.test("parseYoutubeUrl rejects URLs outside YouTube", () => {
   assertThrows(() => parseYoutubeUrl("https://example.com/video"));
+});
+
+Deno.test("parseMusicUrl accepts Spotify tracks, playlists, and albums", () => {
+  assertEquals(
+    parseMusicUrl("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"),
+    "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+  );
+  assertEquals(
+    parseMusicUrl("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"),
+    "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+  );
+  assertEquals(
+    parseMusicUrl("https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy"),
+    "https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy",
+  );
+});
+
+Deno.test("parseMusicUrl rejects unsupported hosts and non-web URLs", () => {
+  assertThrows(() => parseMusicUrl("https://example.com/track/123"));
+  assertThrows(() => parseMusicUrl("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
+});
+
+Deno.test("jobs endpoint queues Spotify URLs", async () => {
+  const directory = await Deno.makeTempDir({ prefix: "music-deal-test-" });
+  const kv = await Deno.openKv(`${directory}/jobs.sqlite3`);
+  const url = "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC";
+
+  try {
+    const response = await handleRequest(
+      new Request("http://localhost/jobs", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url }),
+      }),
+      kv,
+    );
+    const body = await response.json();
+
+    assertEquals(response.status, 202);
+    assertEquals(
+      (await kv.get<{ url: string; status: string; attempts: number }>([
+        "jobs",
+        body.jobId,
+      ]))
+        .value,
+      { url, status: "queued", attempts: 0 },
+    );
+  } finally {
+    kv.close();
+    await Deno.remove(directory, { recursive: true });
+  }
 });
 
 Deno.test("getRemoteFilePath sanitizes path separators in metadata", () => {
@@ -122,7 +174,7 @@ Deno.test(
       await Promise.race([
         retried,
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("retry was not delivered")), 2_000),
+          setTimeout(() => reject(new Error("retry was not delivered")), 2_000)
         ),
       ]);
       assertEquals(
@@ -135,6 +187,49 @@ Deno.test(
     }
   },
 );
+
+Deno.test("retryJob logs detailed errors after the final attempt", async () => {
+  const directory = await Deno.makeTempDir({ prefix: "music-deal-test-" });
+  const kv = await Deno.openKv(`${directory}/jobs.sqlite3`);
+  const job = {
+    id: crypto.randomUUID(),
+    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    urlHash: "test-url-hash",
+  };
+  const messages: string[] = [];
+  const originalError = console.error;
+
+  try {
+    await kv.set(["jobs", job.id], {
+      url: job.url,
+      status: "processing",
+      attempts: 3,
+    });
+    console.error = (...args: unknown[]) => messages.push(args.join(" "));
+
+    await retryJob(
+      job,
+      kv,
+      new AggregateError(
+        [new Error("connection reset")],
+        "Song transfer failed",
+      ),
+    );
+
+    assertEquals(messages.length, 1);
+    assert(messages[0].includes("failed (attempt 3)"));
+    assert(messages[0].includes("Song transfer failed"));
+    assert(messages[0].includes("connection reset"));
+    assertEquals(
+      (await kv.get<{ status: string }>(["jobs", job.id])).value?.status,
+      "failed",
+    );
+  } finally {
+    console.error = originalError;
+    kv.close();
+    await Deno.remove(directory, { recursive: true });
+  }
+});
 
 Deno.test(
   "concurrent identical job requests share one queued job",
@@ -177,7 +272,8 @@ Deno.test("force replaces a queued deduplicated job", async () => {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        url: "https://music.youtube.com/playlist?list=OLAK5uy_nE-SkwNA6lYF99wd-MHzJVqThnUIJGe3I",
+        url:
+          "https://music.youtube.com/playlist?list=OLAK5uy_nE-SkwNA6lYF99wd-MHzJVqThnUIJGe3I",
         force,
       }),
     });
@@ -215,8 +311,7 @@ Deno.test("TaskQueue limits concurrency and executes tasks", async () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
       executed.push(i);
       activeCount--;
-    }),
-  );
+    }));
 
   await Promise.all(tasks);
   assertEquals(maxActiveCount, 2);

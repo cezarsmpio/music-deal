@@ -1,4 +1,4 @@
-import { join } from "@std/path";
+import { basename, join } from "@std/path";
 import SftpClient from "sftp";
 import { type VideoInfo, YtDlp } from "ytdlp-nodejs";
 
@@ -12,6 +12,7 @@ const MAX_JOB_ATTEMPTS = QUEUE_BACKOFF_SCHEDULE.length + 1;
 const KV_PATH = Deno.env.get("KV_PATH") ?? "music-deal.sqlite3";
 const YTDLP_PATH = Deno.env.get("YTDLP_PATH");
 const FFMPEG_PATH = Deno.env.get("FFMPEG_PATH");
+const SPOTDL_PATH = Deno.env.get("SPOTDL_PATH") ?? "spotdl";
 const YTDLP_COOKIES_BASE64 = Deno.env.get("YTDLP_COOKIES_BASE64");
 
 interface Job {
@@ -39,6 +40,24 @@ export function parseYoutubeUrl(url: unknown): string {
     throw new Error("Invalid youtube.com URL");
   }
 
+  return parsedUrl.toString();
+}
+
+export function parseMusicUrl(url: unknown): string {
+  if (typeof url !== "string" || !URL.canParse(url)) {
+    throw new Error("No URL provided or invalid URL");
+  }
+
+  const parsedUrl = new URL(url);
+  const isYoutube =
+    parsedUrl.hostname === "youtube.com" ||
+    parsedUrl.hostname.endsWith(".youtube.com");
+  const isSpotify =
+    parsedUrl.hostname === "spotify.com" ||
+    parsedUrl.hostname.endsWith(".spotify.com");
+  if (!isYoutube && !isSpotify) {
+    throw new Error("URL must be from youtube.com or spotify.com");
+  }
   return parsedUrl.toString();
 }
 
@@ -300,12 +319,82 @@ async function processSongs(
   );
 }
 
-async function processJob(job: Job, kv: Deno.Kv): Promise<void> {
-  const yt = new YtDlp({
-    ...(YTDLP_PATH ? { binaryPath: YTDLP_PATH } : {}),
-    ...(FFMPEG_PATH ? { ffmpegPath: FFMPEG_PATH } : {}),
+async function findFiles(directory: string): Promise<string[]> {
+  const files: string[] = [];
+  for await (const entry of Deno.readDir(directory)) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory) {
+      files.push(...(await findFiles(path)));
+    } else if (entry.isFile && entry.name.toLowerCase().endsWith(".mp3")) {
+      files.push(path);
+    }
+  }
+  return files;
+}
+
+async function downloadSpotify(url: string, directory: string): Promise<void> {
+  const outputTemplate = join(directory, "{artists} - {title}.{output-ext}");
+  const command = new Deno.Command(SPOTDL_PATH, {
+    args: [
+      "download",
+      url,
+      "--format",
+      "mp3",
+      "--output",
+      outputTemplate,
+      "--print-errors",
+    ],
+    stdout: "piped",
+    stderr: "piped",
   });
 
+  let result: Deno.CommandOutput;
+  try {
+    result = await command.output();
+  } catch (error) {
+    throw new Error(`Could not start spotDL (${SPOTDL_PATH})`, {
+      cause: error,
+    });
+  }
+  if (!result.success) {
+    const stdout = new TextDecoder().decode(result.stdout).trim();
+    const stderr = new TextDecoder().decode(result.stderr).trim();
+    throw new Error(
+      `spotDL exited with code ${result.code}${
+        stderr ? `\nstderr: ${stderr}` : ""
+      }${stdout ? `\nstdout: ${stdout}` : ""}`,
+    );
+  }
+}
+
+async function processSpotifyJob(url: string): Promise<void> {
+  const directory = await Deno.makeTempDir({ prefix: "music-deal-spotify-" });
+  try {
+    console.log("Downloading Spotify selection with spotDL...");
+    await downloadSpotify(url, directory);
+    const files = await findFiles(directory);
+    if (files.length === 0) {
+      throw new Error("spotDL completed without producing any MP3 files");
+    }
+
+    for (const file of files) {
+      const filename = basename(file);
+      const remoteFile = join(UPLOAD_MUSIC_DIR, filename);
+      const exists = await withSftp((sftp) => sftp.exists(remoteFile));
+      if (exists) {
+        console.log(`Already exists, skipping: ${filename}`);
+        continue;
+      }
+      console.log(`Uploading: ${filename}`);
+      await withSftp((sftp) => sftp.put(file, remoteFile));
+      console.log(`Uploaded: ${filename}`);
+    }
+  } finally {
+    await Deno.remove(directory, { recursive: true }).catch(() => undefined);
+  }
+}
+
+async function processJob(job: Job, kv: Deno.Kv): Promise<void> {
   const statusEntry = await kv.get<JobStatus>(["jobs", job.id]);
   if (
     !statusEntry.value ||
@@ -333,21 +422,32 @@ async function processJob(job: Job, kv: Deno.Kv): Promise<void> {
 
   await logOperation(kv, job, "processing", status.attempts);
 
-  console.log(`[${job.id}] Getting song info...`);
-  await withCookies(async (cookiesFile) => {
-    const result = await yt.getInfoAsync(
-      job.url,
-      cookiesFile ? { cookies: cookiesFile } : { cookiesFromBrowser: "chrome" },
-    );
-
-    const songs = result._type === "video" ? [result] : result.entries;
-    if (result._type !== "video") {
-      console.log(
-        `[${job.id}] Processing playlist: ${result.title} (${result.entries.length} songs)`,
+  const hostname = new URL(job.url).hostname;
+  if (hostname === "spotify.com" || hostname.endsWith(".spotify.com")) {
+    await processSpotifyJob(job.url);
+  } else {
+    const yt = new YtDlp({
+      ...(YTDLP_PATH ? { binaryPath: YTDLP_PATH } : {}),
+      ...(FFMPEG_PATH ? { ffmpegPath: FFMPEG_PATH } : {}),
+    });
+    console.log(`[${job.id}] Getting song info...`);
+    await withCookies(async (cookiesFile) => {
+      const result = await yt.getInfoAsync(
+        job.url,
+        cookiesFile
+          ? { cookies: cookiesFile }
+          : { cookiesFromBrowser: "chrome" },
       );
-    }
-    await processSongs(songs, yt, cookiesFile);
-  });
+
+      const songs = result._type === "video" ? [result] : result.entries;
+      if (result._type !== "video") {
+        console.log(
+          `[${job.id}] Processing playlist: ${result.title} (${result.entries.length} songs)`,
+        );
+      }
+      await processSongs(songs, yt, cookiesFile);
+    });
+  }
 
   await kv
     .atomic()
@@ -365,13 +465,39 @@ async function logOperation(
   error?: unknown,
 ): Promise<void> {
   const message = error instanceof Error ? error.message : error;
-  console.log(
-    `[${job.id}] ${operation}${attempt ? ` (attempt ${attempt})` : ""}`,
-  );
+  const label = `[${job.id}] ${operation}${
+    attempt ? ` (attempt ${attempt})` : ""
+  }`;
+  if (operation === "failed") {
+    console.error(`${label}: ${formatErrorDetails(error)}`);
+  } else {
+    console.log(label);
+  }
   await kv.set(
     ["jobs", job.id, "operations", Date.now(), crypto.randomUUID()],
     { operation, attempt, error: message, timestamp: new Date().toISOString() },
   );
+}
+
+function formatErrorDetails(error: unknown): string {
+  if (error instanceof Error) {
+    const details = error.stack ?? `${error.name}: ${error.message}`;
+    if (error instanceof AggregateError && error.errors.length > 0) {
+      return `${details}\nErrors:\n${error.errors
+        .map((cause) => `- ${formatErrorDetails(cause)}`)
+        .join("\n")}`;
+    }
+    if (error.cause !== undefined) {
+      return `${details}\nCaused by: ${formatErrorDetails(error.cause)}`;
+    }
+    return details;
+  }
+  if (typeof error === "string") return error;
+  try {
+    return JSON.stringify(error) ?? String(error);
+  } catch {
+    return String(error);
+  }
 }
 
 export async function handleRequest(
@@ -392,7 +518,7 @@ export async function handleRequest(
       throw new Error("Force must be a boolean");
     }
     force = requestForce ?? false;
-    url = parseYoutubeUrl(requestUrl);
+    url = parseMusicUrl(requestUrl);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Invalid request";
     return Response.json({ error: message }, { status: 400 });
