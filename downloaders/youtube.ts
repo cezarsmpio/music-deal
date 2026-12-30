@@ -1,6 +1,7 @@
 import { join } from "@std/path";
 import { type VideoInfo, YtDlp } from "ytdlp-nodejs";
 import { processWithConcurrency, TaskQueue } from "./shared/concurrency.ts";
+import { withCookiesFile } from "./shared/cookies.ts";
 import { getRemoteFilePath as getRemotePath } from "./shared/transfer.ts";
 import type { AudioFile, DownloadContext, Downloader } from "./types.ts";
 
@@ -27,22 +28,6 @@ async function createDownloadPath(): Promise<{
 }> {
   const directory = await Deno.makeTempDir({ prefix: "music-deal-" });
   return { directory, file: join(directory, "audio.mp3") };
-}
-
-async function withCookies<T>(
-  callback: (cookiesFile: string | undefined) => Promise<T>,
-): Promise<T> {
-  if (!YTDLP_COOKIES_BASE64) return await callback(undefined);
-
-  const cookiesFile = await Deno.makeTempFile({
-    prefix: "music-deal-cookies-",
-  });
-  try {
-    await Deno.writeTextFile(cookiesFile, atob(YTDLP_COOKIES_BASE64));
-    return await callback(cookiesFile);
-  } finally {
-    await Deno.remove(cookiesFile).catch(() => undefined);
-  }
 }
 
 async function downloadSong(
@@ -123,7 +108,7 @@ export const youtubeDownloader: Downloader = {
       ...(FFMPEG_PATH ? { ffmpegPath: FFMPEG_PATH } : {}),
     });
     console.log("Getting song info...");
-    await withCookies(async (cookiesFile) => {
+    await withCookiesFile(YTDLP_COOKIES_BASE64, async (cookiesFile) => {
       const result = await yt.getInfoAsync(
         url,
         cookiesFile
